@@ -15,9 +15,6 @@ import (
 	"xprem/internal/jobs"
 	"xprem/internal/types"
 	"xprem/internal/validation"
-
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 )
 
 // IndexStore holds the maps and their indexes.
@@ -40,7 +37,7 @@ var (
 const maxMapSize = 128 << 20
 
 type indexJobQueue interface {
-	Enqueue(ctx context.Context, args river.JobArgs) (string, error)
+	Enqueue(ctx context.Context, args jobs.JobArgs) (string, error)
 }
 
 type Service struct {
@@ -106,9 +103,9 @@ const indexJobKind = "sourcemap-index"
 // indexArgs names the update for uniqueness and the record, and carries the
 // map hash so the worker needs no lookup to start.
 type indexArgs struct {
-	AppId          string `json:"appId" river:"unique"`
-	Branch         string `json:"branch" river:"unique"`
-	UpdateId       string `json:"updateId" river:"unique"`
+	AppId          string `json:"appId" jobs:"unique"`
+	Branch         string `json:"branch" jobs:"unique"`
+	UpdateId       string `json:"updateId" jobs:"unique"`
 	RuntimeVersion string `json:"runtimeVersion"`
 	Hash           string `json:"hash"`
 	// Rebuild writes the index even when the store already holds one.
@@ -117,35 +114,26 @@ type indexArgs struct {
 
 func (indexArgs) Kind() string { return indexJobKind }
 
-func (indexArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{
+func (indexArgs) InsertOpts() jobs.InsertOpts {
+	return jobs.InsertOpts{
 		Queue:       jobs.QueueSourcemapIndex,
 		MaxAttempts: 5,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true,
-			// Unique only while the job is alive: a finished map can be reindexed.
-			ByState: []rivertype.JobState{
-				rivertype.JobStateAvailable,
-				rivertype.JobStatePending,
-				rivertype.JobStateScheduled,
-				rivertype.JobStateRunning,
-				rivertype.JobStateRetryable,
-			},
-		},
+		// Unique only while the job is alive: a finished map can be reindexed.
+		Unique: true,
 	}
 }
 
 type indexWorker struct {
-	river.WorkerDefaults[indexArgs]
+	jobs.WorkerDefaults[indexArgs]
 	service *Service
 }
 
-func (w *indexWorker) Work(ctx context.Context, job *river.Job[indexArgs]) error {
+func (w *indexWorker) Work(ctx context.Context, job *jobs.Job[indexArgs]) error {
 	return w.service.runIndexJob(ctx, job)
 }
 
-func RegisterWorker(workers *river.Workers, service *Service) {
-	river.AddWorker(workers, &indexWorker{service: service})
+func RegisterWorker(workers *jobs.Workers, service *Service) {
+	jobs.AddWorker(workers, &indexWorker{service: service})
 }
 
 // ScheduleIndex records the update's map as pending and queues its index job.
@@ -194,7 +182,7 @@ type indexOutcome struct {
 }
 
 // runIndexJob wraps buildIndex with the sourcemap_indexes bookkeeping.
-func (s *Service) runIndexJob(ctx context.Context, job *river.Job[indexArgs]) error {
+func (s *Service) runIndexJob(ctx context.Context, job *jobs.Job[indexArgs]) error {
 	args := job.Args
 	update := types.Update{AppId: args.AppId, Branch: args.Branch, RuntimeVersion: args.RuntimeVersion, UpdateId: args.UpdateId}
 	s.record(update, func() error { return s.indexes.MarkRunning(ctx, update, args.Hash, job.Attempt) })
@@ -208,7 +196,7 @@ func (s *Service) runIndexJob(ctx context.Context, job *river.Job[indexArgs]) er
 		}
 		return nil
 	}
-	var cancel *river.JobCancelError
+	var cancel *jobs.CancelError
 	// A failure River will retry waits for its next attempt.
 	status := types.SourcemapIndexPending
 	reason := err.Error()
@@ -238,7 +226,7 @@ func (s *Service) record(update types.Update, write func() error) {
 func (s *Service) buildIndex(ctx context.Context, appId, hash string, rebuild bool) (indexOutcome, error) {
 	// Checked again here: the job may have been queued under a license that lapsed since.
 	if !s.licenseValid() {
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonUnavailable, ErrUnavailable))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonUnavailable, ErrUnavailable))
 	}
 	if !rebuild {
 		exists, err := s.store.IndexExists(ctx, appId, hash)
@@ -258,7 +246,7 @@ func (s *Service) buildIndex(ctx context.Context, appId, hash string, rebuild bo
 		return indexOutcome{}, fmt.Errorf("reading map %s: %w", hash, err)
 	}
 	if file == nil {
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: map %s is not in the store", types.SourcemapIndexReasonMapMissing, hash))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: map %s is not in the store", types.SourcemapIndexReasonMapMissing, hash))
 	}
 	defer file.Reader.Close()
 	data, err := io.ReadAll(io.LimitReader(file.Reader, maxMapSize+1))
@@ -266,7 +254,7 @@ func (s *Service) buildIndex(ctx context.Context, appId, hash string, rebuild bo
 		return indexOutcome{}, fmt.Errorf("reading map %s: %w", hash, err)
 	}
 	if len(data) > maxMapSize {
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: map %s exceeds %d MB", types.SourcemapIndexReasonMapTooLarge, hash, maxMapSize>>20))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: map %s exceeds %d MB", types.SourcemapIndexReasonMapTooLarge, hash, maxMapSize>>20))
 	}
 	m, err := parseMap(ctx, data, maxIndexCacheBytes)
 	if err != nil {
@@ -274,16 +262,16 @@ func (s *Service) buildIndex(ctx context.Context, appId, hash string, rebuild bo
 			return indexOutcome{}, err
 		}
 		if errors.Is(err, errSegmentLimit) {
-			return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonIndexTooLarge, err))
+			return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonIndexTooLarge, err))
 		}
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonMapInvalid, err))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonMapInvalid, err))
 	}
 	if IndexSize(m) > maxIndexCacheBytes {
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: the index of map %s exceeds %d MB", types.SourcemapIndexReasonIndexTooLarge, hash, maxIndexCacheBytes>>20))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: the index of map %s exceeds %d MB", types.SourcemapIndexReasonIndexTooLarge, hash, maxIndexCacheBytes>>20))
 	}
 	var index bytes.Buffer
 	if err := WriteIndex(&index, m); err != nil {
-		return indexOutcome{}, river.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonMapInvalid, err))
+		return indexOutcome{}, jobs.JobCancel(fmt.Errorf("%s: %v", types.SourcemapIndexReasonMapInvalid, err))
 	}
 	if err := s.store.PutIndex(ctx, appId, hash, bytes.NewReader(index.Bytes())); err != nil {
 		return indexOutcome{}, fmt.Errorf("storing the index of map %s: %w", hash, err)

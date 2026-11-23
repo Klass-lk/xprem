@@ -25,8 +25,6 @@ import (
 	"xprem/internal/validation"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -41,46 +39,37 @@ const expoHistoryJobKind = "expo-history-import"
 // The update groups are snapshotted at enqueue time so a retry never needs
 // the Expo token, which is not stored.
 type expoHistoryArgs struct {
-	AppId  string                 `json:"appId" river:"unique"`
+	AppId  string                 `json:"appId" jobs:"unique"`
 	Total  int                    `json:"total"`
 	Groups [][]expo.HistoryUpdate `json:"groups"`
 }
 
 func (expoHistoryArgs) Kind() string { return expoHistoryJobKind }
 
-func (expoHistoryArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{
+func (expoHistoryArgs) InsertOpts() jobs.InsertOpts {
+	return jobs.InsertOpts{
 		MaxAttempts: 5,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true,
-			// The default state list also blocks a new job while a finished
-			// one is retained; this list only blocks while one is live.
-			ByState: []rivertype.JobState{
-				rivertype.JobStateAvailable,
-				rivertype.JobStatePending,
-				rivertype.JobStateRunning,
-				rivertype.JobStateRetryable,
-				rivertype.JobStateScheduled,
-			},
-		},
+		// The default state list also blocks a new job while a finished
+		// one is retained; this list only blocks while one is live.
+		Unique: true,
 	}
 }
 
 type expoHistoryWorker struct {
-	river.WorkerDefaults[expoHistoryArgs]
+	jobs.WorkerDefaults[expoHistoryArgs]
 	service *Service
 }
 
-func (w *expoHistoryWorker) Timeout(*river.Job[expoHistoryArgs]) time.Duration {
+func (w *expoHistoryWorker) Timeout(*jobs.Job[expoHistoryArgs]) time.Duration {
 	return time.Hour
 }
 
-func (w *expoHistoryWorker) Work(ctx context.Context, job *river.Job[expoHistoryArgs]) error {
+func (w *expoHistoryWorker) Work(ctx context.Context, job *jobs.Job[expoHistoryArgs]) error {
 	return w.service.copyHistory(ctx, job.Args.AppId, jobs.NewTracker(job.ID), job.Args.Groups)
 }
 
-func RegisterWorker(workers *river.Workers, service *Service) {
-	river.AddWorker(workers, &expoHistoryWorker{service: service})
+func RegisterWorker(workers *jobs.Workers, service *Service) {
+	jobs.AddWorker(workers, &expoHistoryWorker{service: service})
 }
 
 type HistoryJobStatus struct {
@@ -93,7 +82,7 @@ type HistoryJobStatus struct {
 	CancelRequested bool     `json:"cancelRequested"`
 }
 
-func historyJobStatus(job *rivertype.JobRow) *HistoryJobStatus {
+func historyJobStatus(job *jobs.JobRow) *HistoryJobStatus {
 	var args expoHistoryArgs
 	_ = json.Unmarshal(job.EncodedArgs, &args)
 	output := jobs.OutputOf(job)

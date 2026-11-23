@@ -391,11 +391,6 @@ func InitDependencies(ctx context.Context) (*AppContainer, func()) {
 				jobsClient.AddPeriodic(errorGroupsSweep.PeriodicJob())
 			}
 		}
-		if config.ShouldRunMigrations() {
-			if err := jobsClient.Migrate(ctx); err != nil {
-				log.Fatalf("Job system migration failed: %v", err)
-			}
-		}
 		if scheduled {
 			if err := jobsClient.Prepare(ctx); err != nil {
 				log.Fatalf("Job system startup failed: %v", err)

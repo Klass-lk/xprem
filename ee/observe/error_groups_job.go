@@ -10,9 +10,7 @@ import (
 	"log"
 	"time"
 	"xprem/ee/symbolication"
-
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
+	"xprem/internal/jobs"
 )
 
 // IndexOpener opens the index of the source map of an update.
@@ -144,39 +142,31 @@ type errorGroupsSweepArgs struct{}
 func (errorGroupsSweepArgs) Kind() string { return "error-groups-sweep" }
 
 // A run still going when the next is due is not doubled.
-func (errorGroupsSweepArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{
+func (errorGroupsSweepArgs) InsertOpts() jobs.InsertOpts {
+	return jobs.InsertOpts{
 		MaxAttempts: 1,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true,
-			ByState: []rivertype.JobState{
-				rivertype.JobStateAvailable,
-				rivertype.JobStatePending,
-				rivertype.JobStateScheduled,
-				rivertype.JobStateRunning,
-			},
-		},
+		Unique:      true,
 	}
 }
 
 type errorGroupsWorker struct {
-	river.WorkerDefaults[errorGroupsSweepArgs]
+	jobs.WorkerDefaults[errorGroupsSweepArgs]
 	sweep *ErrorGroupsSweep
 }
 
-func (w *errorGroupsWorker) Work(ctx context.Context, _ *river.Job[errorGroupsSweepArgs]) error {
+func (w *errorGroupsWorker) Work(ctx context.Context, _ *jobs.Job[errorGroupsSweepArgs]) error {
 	return w.sweep.Run(ctx)
 }
 
-func RegisterErrorGroupsWorker(workers *river.Workers, sweep *ErrorGroupsSweep) {
-	river.AddWorker(workers, &errorGroupsWorker{sweep: sweep})
+func RegisterErrorGroupsWorker(workers *jobs.Workers, sweep *ErrorGroupsSweep) {
+	jobs.AddWorker(workers, &errorGroupsWorker{sweep: sweep})
 }
 
-// PeriodicJob schedules the sweep; River runs it on one replica only.
-func (s *ErrorGroupsSweep) PeriodicJob() *river.PeriodicJob {
-	return river.NewPeriodicJob(
-		river.PeriodicInterval(errorGroupsSweepInterval),
-		func() (river.JobArgs, *river.InsertOpts) { return errorGroupsSweepArgs{}, nil },
-		&river.PeriodicJobOpts{RunOnStart: true},
+// PeriodicJob schedules the sweep; one replica inserts each run.
+func (s *ErrorGroupsSweep) PeriodicJob() *jobs.PeriodicJob {
+	return jobs.NewPeriodicJob(
+		errorGroupsSweepInterval,
+		func() jobs.JobArgs { return errorGroupsSweepArgs{} },
+		true,
 	)
 }

@@ -14,7 +14,6 @@ import (
 	"xprem/internal/database/clickhouse"
 	"xprem/internal/database/postgres"
 	"xprem/internal/database/postgres/migrations"
-	"xprem/internal/jobs"
 
 	_ "xprem/internal/bucketmigrations"
 )
@@ -44,13 +43,7 @@ func main() {
 	migrations.SetEngine(dbEngine)
 	postgres.RunDBMigrations(dbUrl)
 
-	jobsClient, err := jobs.NewClient(dbEngine)
-	if err != nil {
-		log.Fatalf("Job system initialization failed: %v", err)
-	}
-	if err := jobsClient.Migrate(ctx); err != nil {
-		log.Fatalf("Job system migration failed: %v", err)
-	}
+	// The job queue tables are part of the goose schema.
 
 	// Mirrors the server: no ClickHouse connection under DISABLE_DEVICE_TELEMETRY.
 	if chUrl := config.GetClickHouseURL(); chUrl != "" && !config.IsDeviceTelemetryDisabled() {
