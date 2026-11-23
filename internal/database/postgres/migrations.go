@@ -27,6 +27,17 @@ func AcquireMigrationLock(dbURL string, lease string) func() {
 }
 
 func RunDBMigrations(dbURL string) {
+	if dbconn.IsDSQL(dbURL) {
+		log.Println("🔧 [DATABASE] Checking and running Aurora DSQL schema migrations...")
+		release := AcquireMigrationLock(dbURL, MigrationLease)
+		defer release()
+		if err := runDSQLMigrations(context.Background(), dbURL); err != nil {
+			log.Fatalf("🚨 [DATABASE] Aurora DSQL migration execution failed: %v", err)
+		}
+		log.Println("🎉 [DATABASE] Aurora DSQL schema up to date!")
+		return
+	}
+
 	db, err := dbconn.OpenStdDB(context.Background(), dbURL)
 	if err != nil {
 		log.Fatalf("❌ [DATABASE] Failed to open SQL connection for schema migrations: %v", err)
