@@ -11,14 +11,12 @@ package pgtest
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"os"
 	"testing"
 	"time"
+	"xprem/internal/database/dbconn"
 	"xprem/internal/database/postgres"
-
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // Upper bound on waiting for the other test packages to finish.
@@ -40,7 +38,13 @@ func RunSerialized(m *testing.M) int {
 		return m.Run()
 	}
 
-	db, err := sql.Open("pgx", dbURL)
+	if dbconn.IsDSQL(dbURL) {
+		// Aurora DSQL has no advisory locks; run the packages one at a time
+		// yourself (go test -p 1) when they share a cluster.
+		return m.Run()
+	}
+
+	db, err := dbconn.OpenStdDB(context.Background(), dbURL)
 	if err != nil {
 		log.Fatalf("pgtest: failed to open connection for the package lock: %v", err)
 	}

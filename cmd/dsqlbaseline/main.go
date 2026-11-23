@@ -225,9 +225,34 @@ func readIndexes(ctx context.Context, conn *pgx.Conn, t *table) ([]string, error
 			notes = append(notes, fmt.Sprintf("index %s (%s on %s)", name, method, tableName))
 			continue
 		}
-		t.indexes = append(t.indexes, fmt.Sprintf("CREATE %sINDEX ASYNC IF NOT EXISTS %s ON %s %s", unique, name, tableName, rest))
+		keys, tail := splitKeyList(rest)
+		if sorted := sortOrder.ReplaceAllString(keys, ""); sorted != keys {
+			notes = append(notes, fmt.Sprintf("sort order of index %s %s (DSQL indexes are ascending; a backward scan serves the rest)", name, keys))
+			keys = sorted
+		}
+		t.indexes = append(t.indexes, fmt.Sprintf("CREATE %sINDEX ASYNC IF NOT EXISTS %s ON %s %s%s", unique, name, tableName, keys, tail))
 	}
 	return notes, rows.Err()
+}
+
+// sortOrder is an ASC or DESC on an index key, which DSQL does not accept.
+var sortOrder = regexp.MustCompile(`\s+(ASC|DESC)\b`)
+
+// splitKeyList splits "(a, b DESC) WHERE ..." into its key list and the rest.
+func splitKeyList(def string) (keys, rest string) {
+	depth := 0
+	for i, r := range def {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return def[:i+1], def[i+1:]
+			}
+		}
+	}
+	return def, ""
 }
 
 func createTable(t *table) string {

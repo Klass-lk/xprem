@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 	"xprem/internal/database"
@@ -56,6 +57,7 @@ func (s *PostgresBranchRepository) DeleteBranchByName(ctx context.Context, appId
 		// Too many updates for one transaction on Aurora DSQL: delete them in
 		// batches, then the branch. Never for a protected branch, which the
 		// DELETE below refuses as usual.
+		log.Printf("[branches] branch %s is too large to delete in one transaction, deleting its updates in batches", branchName)
 		branch, lookupErr := s.engine.Queries.GetBranchIDForDelete(ctx, pgdb.GetBranchIDForDeleteParams{AppID: pgAppID, Name: branchName})
 		if lookupErr != nil {
 			return lookupErr

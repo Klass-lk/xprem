@@ -86,6 +86,9 @@ var dsqlForbidden = []struct {
 // checked for it.
 var arrayColumn = regexp.MustCompile(`(?i)(^|[^:\w])(TEXT|CIDR|INET|INTEGER|INT|BIGINT|SMALLINT|UUID|BOOLEAN|VARCHAR(\(\d+\))?|JSONB|TIMESTAMPTZ)\s*\[\]`)
 
+// sortedIndexKey is an index key with a sort order, which DSQL refuses.
+var sortedIndexKey = regexp.MustCompile(`(?i)\bCREATE\s+(UNIQUE\s+)?INDEX\b[^;]*\([^;)]*\b(ASC|DESC)\b[^;]*\)`)
+
 // nonConcurrentIndex is CREATE INDEX without CONCURRENTLY: on DSQL every
 // index is built ASYNC, which dsqlSQL derives from CONCURRENTLY.
 var nonConcurrentIndex = regexp.MustCompile(`(?i)\bCREATE\s+(UNIQUE\s+)?INDEX\s+(IF\s+NOT\s+EXISTS\s+)?[a-z_]`)
@@ -122,6 +125,9 @@ func TestMigrationsAfterBaselineStayDSQLCompatible(t *testing.T) {
 		}
 		if arrayColumn.MatchString(up) {
 			t.Errorf("%s: no array columns, store a JSONB array (%s)", entry.Name(), arrayColumn.FindString(up))
+		}
+		if match := sortedIndexKey.FindString(up); match != "" {
+			t.Errorf("%s: DSQL index keys take no ASC/DESC, a backward scan serves descending order: %q", entry.Name(), match)
 		}
 		if match := nonConcurrentIndex.FindString(up); match != "" && !strings.Contains(strings.ToUpper(match), "CONCURRENTLY") {
 			t.Errorf("%s: build indexes with CREATE INDEX CONCURRENTLY (ASYNC on DSQL): %q", entry.Name(), match)

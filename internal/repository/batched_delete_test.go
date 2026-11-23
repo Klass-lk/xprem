@@ -50,17 +50,49 @@ func seedApp(t *testing.T, engine *database.Engine, updates, devices int) (uuid.
 	if err := engine.Pool.QueryRow(ctx, `INSERT INTO runtime_versions (app_id, version) VALUES ($1, '1') RETURNING id`, appID).Scan(&runtimeID); err != nil {
 		t.Fatal(err)
 	}
+	// Seeded in chunks: Aurora DSQL refuses more than 3,000 rows per
+	// transaction, which is the point of the code under test.
+	const chunk = 500
 	// Update i+1 names update i as its control, so only the newest is a leaf.
-	exec(`INSERT INTO updates (id, branch_id, runtime_version_id, update_type, commit_hash, platform, update_uuid, control_update_id)
-		SELECT g, $1, $2, 0, 'abc', 'ios', gen_random_uuid(), CASE WHEN g > 1 THEN g - 1 END
-		FROM generate_series(1, $3) g`, branchID, runtimeID, updates)
-	exec(`INSERT INTO device_identity (app_id, eas_client_id) SELECT $1, gen_random_uuid() FROM generate_series(1, $2)`, appID, devices)
-	exec(`INSERT INTO device_update_failures (app_id, eas_client_id, update_id, failure_type)
-		SELECT d.app_id, d.eas_client_id, gen_random_uuid(), kind
-		FROM device_identity d, (VALUES ('update_issue'), ('runtime_issue')) k(kind)
-		WHERE d.app_id = $1`, appID)
-	exec(`INSERT INTO device_health_outbox (event_type, app_id, eas_client_id, update_id)
-		SELECT 'failure', app_id, eas_client_id, update_id FROM device_update_failures WHERE app_id = $1`, appID)
+	for from := 1; from <= updates; from += chunk {
+		exec(`INSERT INTO updates (id, branch_id, runtime_version_id, update_type, commit_hash, platform, update_uuid, control_update_id)
+			SELECT g, $1, $2, 0, 'abc', 'ios', gen_random_uuid(), CASE WHEN g > 1 THEN g - 1 END
+			FROM generate_series($3::int, $4::int) g`, branchID, runtimeID, from, min(from+chunk-1, updates))
+	}
+	for from := 1; from <= devices; from += chunk {
+		n := min(chunk, devices-from+1)
+		exec(`INSERT INTO device_identity (app_id, eas_client_id) SELECT $1, gen_random_uuid() FROM generate_series(1, $2::int)`, appID, n)
+	}
+	// Two failures and two outbox events per device, a chunk of devices at a time.
+	for {
+		var inserted int64
+		tag, err := engine.Pool.Exec(ctx, `INSERT INTO device_update_failures (app_id, eas_client_id, update_id, failure_type)
+			SELECT d.app_id, d.eas_client_id, gen_random_uuid(), k.kind
+			FROM (SELECT app_id, eas_client_id FROM device_identity di
+			      WHERE di.app_id = $1 AND NOT EXISTS (
+			          SELECT 1 FROM device_update_failures f WHERE f.app_id = di.app_id AND f.eas_client_id = di.eas_client_id)
+			      LIMIT $2::int) d,
+			     (VALUES ('update_issue'), ('runtime_issue')) k(kind)`, appID, chunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inserted = tag.RowsAffected(); inserted == 0 {
+			break
+		}
+	}
+	for {
+		tag, err := engine.Pool.Exec(ctx, `INSERT INTO device_health_outbox (event_type, app_id, eas_client_id, update_id)
+			SELECT 'failure', f.app_id, f.eas_client_id, f.update_id FROM device_update_failures f
+			WHERE f.app_id = $1 AND NOT EXISTS (
+			    SELECT 1 FROM device_health_outbox o WHERE o.app_id = f.app_id AND o.update_id = f.update_id)
+			LIMIT $2::int`, appID, 2*chunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tag.RowsAffected() == 0 {
+			break
+		}
+	}
 	return appID, branchID
 }
 
@@ -105,4 +137,23 @@ func TestDrainAppEmptiesEverythingUnderIt(t *testing.T) {
 	if n := countRows(t, engine, `SELECT count(*) FROM device_identity WHERE app_id = $1`, other); n != 3 {
 		t.Errorf("other app lost devices: %d left", n)
 	}
+}
+
+// TestDeleteLargeApp deletes an app whose cascade far exceeds 3,000 rows
+// through the repository: one statement on Postgres, the batched fallback on
+// Aurora DSQL.
+func TestDeleteLargeApp(t *testing.T) {
+	engine := batchedDeleteEngine(t)
+	appID, _ := seedApp(t, engine, 300, 1500)
+	repo := NewPostgresAppRepository(engine)
+	if err := repo.DeleteAppByID(context.Background(), appID.String()); err != nil {
+		t.Fatalf("deleting a large app: %v", err)
+	}
+	if n := countRows(t, engine, `SELECT count(*) FROM apps WHERE id = $1`, appID); n != 0 {
+		t.Fatal("app still there")
+	}
+	if n := countRows(t, engine, `SELECT count(*) FROM device_identity WHERE app_id = $1`, appID); n != 0 {
+		t.Fatalf("%d devices left", n)
+	}
+	t.Logf("deleted on DSQL=%v", engine.DSQL)
 }

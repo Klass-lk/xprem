@@ -3,8 +3,17 @@
 -- baseline-version: 20261123120300
 --
 -- Left out (DSQL has no equivalent; only query speed is affected):
+--   sort order of index idx_audit_log_events_action (action, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_audit_log_events_actor (actor_id, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_audit_log_events_app (app_id, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
 --   index idx_device_identity_metadata (gin on device_identity)
+--   sort order of index idx_identity_value_stats_top (app_id, key, device_count DESC, value) (DSQL indexes are ascending; a backward scan serves the rest)
 --   index idx_identity_value_stats_trgm (gin on identity_value_stats)
+--   sort order of index idx_updates_branch_runtime_created (branch_id, runtime_version_id, created_at DESC, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_updates_latest_lookup (branch_id, platform, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_updates_pagination (branch_id, runtime_version_id, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_updates_rv_platform_branch (runtime_version_id, platform, branch_id, created_at DESC) (DSQL indexes are ascending; a backward scan serves the rest)
+--   sort order of index idx_updates_serving_heads (branch_id, runtime_version_id, platform, id DESC) (DSQL indexes are ascending; a backward scan serves the rest)
 
 CREATE TABLE IF NOT EXISTS apps (
     id uuid NOT NULL,
@@ -475,13 +484,13 @@ CREATE TABLE IF NOT EXISTS user_app_grants (
 CREATE INDEX ASYNC IF NOT EXISTS idx_api_keys_lookup ON api_keys (app_id, hashed_key) WHERE (revoked_at IS NULL)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_action ON audit_log_events (action, id DESC)
+CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_action ON audit_log_events (action, id)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_actor ON audit_log_events (actor_id, id DESC)
+CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_actor ON audit_log_events (actor_id, id)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_app ON audit_log_events (app_id, id DESC)
+CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_app ON audit_log_events (app_id, id)
 ;
 
 CREATE INDEX ASYNC IF NOT EXISTS idx_audit_log_events_occurred ON audit_log_events (occurred_at)
@@ -502,13 +511,13 @@ CREATE UNIQUE INDEX ASYNC IF NOT EXISTS uq_background_jobs_live ON background_jo
 CREATE INDEX ASYNC IF NOT EXISTS idx_branches_name_app_id ON branches (name, app_id)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_updates_branch_runtime_created ON updates (branch_id, runtime_version_id, created_at DESC, id DESC) INCLUDE (commit_hash, rollout_percentage) WHERE (checked_at IS NOT NULL)
+CREATE INDEX ASYNC IF NOT EXISTS idx_updates_branch_runtime_created ON updates (branch_id, runtime_version_id, created_at, id) INCLUDE (commit_hash, rollout_percentage) WHERE (checked_at IS NOT NULL)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_updates_latest_lookup ON updates (branch_id, platform, id DESC) WHERE (checked_at IS NOT NULL)
+CREATE INDEX ASYNC IF NOT EXISTS idx_updates_latest_lookup ON updates (branch_id, platform, id) WHERE (checked_at IS NOT NULL)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_updates_pagination ON updates (branch_id, runtime_version_id, id DESC) INCLUDE (publish_group) WHERE (checked_at IS NOT NULL)
+CREATE INDEX ASYNC IF NOT EXISTS idx_updates_pagination ON updates (branch_id, runtime_version_id, id) INCLUDE (publish_group) WHERE (checked_at IS NOT NULL)
 ;
 
 CREATE INDEX ASYNC IF NOT EXISTS idx_updates_publish_group ON updates (publish_group) WHERE ((publish_group IS NOT NULL) AND (checked_at IS NOT NULL))
@@ -520,10 +529,10 @@ CREATE INDEX ASYNC IF NOT EXISTS idx_updates_runtime_version_id ON updates (runt
 CREATE INDEX ASYNC IF NOT EXISTS idx_updates_rv_branch_checked ON updates (runtime_version_id, branch_id) WHERE (checked_at IS NOT NULL)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_updates_rv_platform_branch ON updates (runtime_version_id, platform, branch_id, created_at DESC) WHERE (checked_at IS NOT NULL)
+CREATE INDEX ASYNC IF NOT EXISTS idx_updates_rv_platform_branch ON updates (runtime_version_id, platform, branch_id, created_at) WHERE (checked_at IS NOT NULL)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_updates_serving_heads ON updates (branch_id, runtime_version_id, platform, id DESC) WHERE (checked_at IS NOT NULL)
+CREATE INDEX ASYNC IF NOT EXISTS idx_updates_serving_heads ON updates (branch_id, runtime_version_id, platform, id) WHERE (checked_at IS NOT NULL)
 ;
 
 CREATE INDEX ASYNC IF NOT EXISTS idx_updates_update_uuid ON updates (update_uuid)
@@ -565,7 +574,7 @@ CREATE INDEX ASYNC IF NOT EXISTS idx_device_identity_publish_group ON device_ide
 CREATE INDEX ASYNC IF NOT EXISTS idx_device_update_failures_update ON device_update_failures (app_id, update_id)
 ;
 
-CREATE INDEX ASYNC IF NOT EXISTS idx_identity_value_stats_top ON identity_value_stats (app_id, key, device_count DESC, value)
+CREATE INDEX ASYNC IF NOT EXISTS idx_identity_value_stats_top ON identity_value_stats (app_id, key, device_count, value)
 ;
 
 CREATE INDEX ASYNC IF NOT EXISTS idx_users_admins ON users (id) WHERE is_admin
