@@ -1363,16 +1363,24 @@ WHERE id AND last_exported_id = $1;
 
 -- name: PurgeAuditLogEventsBefore :execresult
 -- The retention purge, the audit table's single mutation besides inserts.
+-- One batch per call (see batched_deletes.sql): the caller loops.
 DELETE FROM audit_log_events
-WHERE occurred_at < $1;
+WHERE id IN (
+    SELECT e.id FROM audit_log_events e
+    WHERE e.occurred_at < $1
+    LIMIT sqlc.arg(batch));
 
 -- name: PurgeExportedAuditLogEventsBefore :execresult
 -- The retention purge while archiving is enabled: an expired row that the
 -- exporter has not archived yet is kept until it is, so "purged rows live on
 -- in the archive" holds even when the purge races a large export backlog.
+-- One batch per call, like PurgeAuditLogEventsBefore.
 DELETE FROM audit_log_events
-WHERE occurred_at < $1
-  AND id <= (SELECT last_exported_id FROM audit_export_state);
+WHERE id IN (
+    SELECT e.id FROM audit_log_events e
+    WHERE e.occurred_at < $1
+      AND e.id <= (SELECT last_exported_id FROM audit_export_state)
+    LIMIT sqlc.arg(batch));
 
 -- name: CountAuditLogEvents :one
 -- Same filters as ListAuditLogEvents minus the cursor: the total the viewer
@@ -1409,10 +1417,6 @@ WHERE app_id = $1 AND key = $2;
 -- Wipes the autocomplete entries of a key when it leaves the allowlist, so
 -- searchMetadata never suggests values of a key the operator removed. The
 -- values already merged into device_identity.metadata are left in place.
--- name: DeleteIdentityValueStatsForKey :exec
-DELETE FROM identity_value_stats
-WHERE app_id = $1 AND key = $2;
-
 -- Creates the row if this install was never seen. Split from the update on
 -- purpose: FOR UPDATE cannot lock a row that does not exist yet, so two
 -- concurrent first identifies of the same install would both merge against
@@ -2352,8 +2356,7 @@ WHERE id = ANY(sqlc.arg('ids')::bigint[]);
 -- A deployment with no ClickHouse has no historical-health consumer. Its
 -- uniform no-ClickHouse replicas periodically discard this otherwise
 -- unbounded queue; PostgreSQL instant-T health does not depend on it.
--- name: DiscardDeviceHealthOutbox :exec
-DELETE FROM device_health_outbox;
+-- The loop lives in Engine callers: DrainHealthOutbox in batched_deletes.sql.
 
 -- Absolute current health for every update the fleet is on. Three kinds of
 -- row, and they answer different questions:

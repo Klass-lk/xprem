@@ -68,6 +68,31 @@ type AuditLogEvent struct {
 	Metadata      []byte             `json:"metadata"`
 }
 
+type BackgroundJob struct {
+	ID                int64              `json:"id"`
+	Kind              string             `json:"kind"`
+	Queue             string             `json:"queue"`
+	Args              []byte             `json:"args"`
+	UniqueKey         *string            `json:"unique_key"`
+	State             string             `json:"state"`
+	Attempt           int32              `json:"attempt"`
+	MaxAttempts       int32              `json:"max_attempts"`
+	Errors            []byte             `json:"errors"`
+	Output            []byte             `json:"output"`
+	AttemptedBy       *string            `json:"attempted_by"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	ScheduledAt       pgtype.Timestamptz `json:"scheduled_at"`
+	AttemptedAt       pgtype.Timestamptz `json:"attempted_at"`
+	LeaseExpiresAt    pgtype.Timestamptz `json:"lease_expires_at"`
+	CancelRequestedAt pgtype.Timestamptz `json:"cancel_requested_at"`
+	FinalizedAt       pgtype.Timestamptz `json:"finalized_at"`
+}
+
+type BackgroundJobSchedule struct {
+	Name      string             `json:"name"`
+	NextRunAt pgtype.Timestamptz `json:"next_run_at"`
+}
+
 type Blob struct {
 	AppID       pgtype.UUID        `json:"app_id"`
 	Hash        string             `json:"hash"`

@@ -131,8 +131,12 @@ func (s *PostgresIdentityRepository) UpsertSchemaKey(ctx context.Context, appID 
 	return saved, nil
 }
 
-// DeleteSchemaKey removes a key from the allowlist and wipes its autocomplete stats in the
-// same transaction. Values already merged into device metadata are left in place.
+// DeleteSchemaKey removes a key from the allowlist, then wipes its autocomplete stats in
+// batches: a key can have any number of distinct values, more than one transaction may
+// delete on Aurora DSQL. Ingestion stops counting the key as soon as it leaves the
+// allowlist, so the stats left by an interrupted wipe are only stale autocomplete
+// entries, gone on the next delete of the key. Values already merged into device metadata
+// are left in place.
 func (s *PostgresIdentityRepository) DeleteSchemaKey(ctx context.Context, appID string, key string) (bool, error) {
 	appUUID, err := repository.ParsePgUUID(appID)
 	if err != nil {
@@ -144,14 +148,16 @@ func (s *PostgresIdentityRepository) DeleteSchemaKey(ctx context.Context, appID 
 		if err != nil {
 			return fmt.Errorf("deleting identity schema key: %w", err)
 		}
-		if err := q.DeleteIdentityValueStatsForKey(ctx, pgdb.DeleteIdentityValueStatsForKeyParams{AppID: appUUID, Key: key}); err != nil {
-			return fmt.Errorf("deleting identity value stats: %w", err)
-		}
 		deleted = tag.RowsAffected() > 0
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if _, err := database.DrainBatches(ctx, database.DeleteBatch, func(ctx context.Context, batch int32) (int64, error) {
+		return s.engine.Queries.DrainIdentityValueStatsForKey(ctx, pgdb.DrainIdentityValueStatsForKeyParams{AppID: appUUID, Key: key, Batch: batch})
+	}); err != nil {
+		return deleted, fmt.Errorf("deleting identity value stats: %w", err)
 	}
 	return deleted, nil
 }

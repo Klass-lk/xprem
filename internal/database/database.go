@@ -210,3 +210,12 @@ func (e *Engine) withTxOnce(ctx context.Context, fn func(q *pgdb.Queries) error,
 	}
 	return nil
 }
+
+// DiscardDeviceHealthOutbox empties the device health outbox, in batches. A
+// deployment with no ClickHouse has no consumer for it.
+func (e *Engine) DiscardDeviceHealthOutbox(ctx context.Context) error {
+	_, err := DrainBatches(ctx, DeleteBatch, func(ctx context.Context, batch int32) (int64, error) {
+		return e.Queries.DrainHealthOutbox(ctx, batch)
+	})
+	return err
+}

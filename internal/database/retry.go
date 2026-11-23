@@ -107,3 +107,39 @@ func (r *retryingRow) Scan(dest ...any) error {
 		return r.pool.QueryRow(r.ctx, r.sql, r.args...).Scan(dest...)
 	})
 }
+
+// DeleteBatch is the row budget of one batched statement: far below Aurora
+// DSQL's 3,000 rows per transaction, cascades included.
+const DeleteBatch = 1000
+
+// IsRowLimitExceeded reports DSQL refusing a transaction that modifies more
+// than 3,000 rows (SQLSTATE 54000). Postgres has no such limit.
+func IsRowLimitExceeded(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "54000"
+}
+
+// DrainBatches runs one batch at a time until a batch affects fewer than
+// batch rows, and returns the rows affected in total. Each batch is its own
+// transaction, so a drain interrupted halfway leaves the rest for the next.
+func DrainBatches(ctx context.Context, batch int32, run func(ctx context.Context, batch int32) (int64, error)) (int64, error) {
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		var n int64
+		err := RetryOnConflict(ctx, func() error {
+			var err error
+			n, err = run(ctx, batch)
+			return err
+		})
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n < int64(batch) {
+			return total, nil
+		}
+	}
+}
