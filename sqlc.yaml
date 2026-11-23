@@ -12,6 +12,22 @@ sql:
         emit_json_tags: true
         emit_pointers_for_null_types: true
         overrides:
+          # Array columns are JSONB (Aurora DSQL stores no arrays); pgx's JSON
+          # codec marshals the slices directly.
+          - column: "roles.permissions"
+            go_type: { type: "string", slice: true }
+          - column: "user_app_grants.extra_permissions"
+            go_type: { type: "string", slice: true }
+          - column: "sso_config.allowed_email_domains"
+            go_type: { type: "string", slice: true }
+          - column: "sso_config.allowed_groups"
+            go_type: { type: "string", slice: true }
+          - column: "api_key_branch_rules.actions"
+            go_type: { type: "string", slice: true }
+          - column: "oauth_clients.redirect_uris"
+            go_type: { type: "string", slice: true }
+          - column: "api_keys.allowed_ips"
+            go_type: { import: "net/netip", type: "Prefix", slice: true }
           - column: "updates.asset_mapping"
             go_type:
               import: "xprem/internal/types"

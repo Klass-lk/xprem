@@ -57,6 +57,7 @@ func IsForeignKeyViolation(err error) bool {
 type DBTX interface {
 	pgdb.DBTX
 	Begin(ctx context.Context) (pgx.Tx, error)
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
 	Close()
 }
 
@@ -176,8 +177,24 @@ func (e *Engine) WithTx(ctx context.Context, fn func(q *pgdb.Queries) error) err
 	})
 }
 
-func (e *Engine) withTxOnce(ctx context.Context, fn func(q *pgdb.Queries) error) error {
-	tx, err := e.DB.Begin(ctx)
+// WithSnapshotTx is WithTx at REPEATABLE READ, the only isolation Aurora
+// DSQL offers. Work that reads rows, decides, and writes based on what it
+// read (an outbox diff) uses it so Postgres behaves as DSQL does: a
+// concurrent writer of the same rows fails one of the two with a
+// serialization failure, which is retried, instead of both acting on a stale
+// read.
+func (e *Engine) WithSnapshotTx(ctx context.Context, fn func(q *pgdb.Queries) error) error {
+	return RetryOnConflict(ctx, func() error {
+		return e.withTxOnce(ctx, fn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	})
+}
+
+func (e *Engine) withTxOnce(ctx context.Context, fn func(q *pgdb.Queries) error, opts ...pgx.TxOptions) error {
+	var txOptions pgx.TxOptions
+	if len(opts) > 0 {
+		txOptions = opts[0]
+	}
+	tx, err := e.DB.BeginTx(ctx, txOptions)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}

@@ -171,6 +171,12 @@ type DeviceUpdateRuntimeState struct {
 	LastCrashedAt pgtype.Timestamptz `json:"last_crashed_at"`
 }
 
+type DistributedLock struct {
+	Name      string             `json:"name"`
+	Owner     string             `json:"owner"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+}
+
 type EnterpriseLicense struct {
 	Singleton              bool               `json:"singleton"`
 	LicenseKey             string             `json:"license_key"`
