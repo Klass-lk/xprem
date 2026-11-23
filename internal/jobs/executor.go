@@ -56,9 +56,9 @@ type executor struct {
 	jobsRunning sync.WaitGroup
 	wakeUp      chan struct{}
 
-	mu       sync.Mutex
-	inFlight map[string]int
-	running  map[int64]*runningJob
+	mu        sync.Mutex
+	inFlight  map[string]int
+	running   map[int64]*runningJob
 	lastSweep time.Time
 }
 
