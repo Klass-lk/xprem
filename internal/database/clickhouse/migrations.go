@@ -15,8 +15,8 @@ import (
 //go:embed migrations/*.sql
 var embedMigrations embed.FS
 
-// RunDBMigrations applies the ClickHouse schema. ClickHouse has no advisory
-// locks, so cross-replica serialization borrows a Postgres one (see
+// RunDBMigrations applies the ClickHouse schema. ClickHouse has no locks to
+// serialize on, so cross-replica serialization borrows a Postgres lease (see
 // postgres.AcquireMigrationLock): the control plane is always configured
 // when ClickHouse is, since Observe requires DB mode. Without it,
 // concurrently booting replicas would race inside goose's version
@@ -28,7 +28,7 @@ var embedMigrations embed.FS
 // clobbering them here would break any later (or test-parallel) Postgres
 // migration run.
 func RunDBMigrations(dsn string, controlPlaneDBURL string) {
-	release := postgres.AcquireMigrationLock(controlPlaneDBURL, postgres.ClickHouseMigrationLockID)
+	release := postgres.AcquireMigrationLock(controlPlaneDBURL, postgres.ClickHouseMigrationLease)
 	defer release()
 
 	db, err := sql.Open("clickhouse", dsn)

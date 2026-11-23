@@ -40,8 +40,8 @@ type Client struct {
 }
 
 func NewClient(engine *database.Engine) (*Client, error) {
-	pool, ok := engine.DB.(*pgxpool.Pool)
-	if !ok {
+	pool := engine.Pool
+	if pool == nil {
 		return nil, fmt.Errorf("the jobs client needs the pgx pool, got %T", engine.DB)
 	}
 	return &Client{pool: pool, workers: river.NewWorkers()}, nil
@@ -64,7 +64,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to prepare the river migrator: %w", err)
 	}
-	release, err := postgres.AcquireAdvisoryLock(ctx, c.pool.Config().ConnConfig, postgres.RiverMigrationLockID, "river migration")
+	release, err := postgres.AcquireLease(ctx, c.pool.Config().ConnString(), postgres.JobsMigrationLease)
 	if err != nil {
 		return err
 	}

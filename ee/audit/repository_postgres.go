@@ -152,9 +152,9 @@ func (s *PostgresAuditRepository) ExportCursor(ctx context.Context) (int64, erro
 	return cursor, nil
 }
 
-// TryExportLock claims the "one exporter at a time" advisory lock.
+// TryExportLock claims the "one exporter at a time" lease.
 func (s *PostgresAuditRepository) TryExportLock(ctx context.Context) (func(), bool, error) {
-	return postgres.TryAdvisoryLock(ctx, s.engine.DB, postgres.AuditExportLockID, "audit export")
+	return postgres.TryLease(ctx, s.engine.Pool, postgres.AuditExportLease)
 }
 
 func (s *PostgresAuditRepository) AdvanceExportCursor(ctx context.Context, from int64, to int64) (bool, error) {

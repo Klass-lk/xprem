@@ -2,30 +2,24 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
 	"embed"
 	"log"
+	"xprem/internal/database/dbconn"
 	_ "xprem/internal/database/postgres/migrations"
 
-	"github.com/jackc/pgx/v5"
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 )
 
 //go:embed migrations/*
 var embedMigrations embed.FS
 
-// AcquireMigrationLock serializes migrators racing on the same lock id:
+// AcquireMigrationLock serializes migrators racing on the same lease:
 // parallel test packages sharing one TEST_DATABASE_URL, or multiple server
 // replicas booting simultaneously — the first applies, the rest wait then
-// no-op. It exits the process when the lock cannot be taken; use
-// AcquireAdvisoryLock to handle the error instead.
-func AcquireMigrationLock(dbURL string, lockID int64) func() {
-	connConfig, err := pgx.ParseConfig(dbURL)
-	if err != nil {
-		log.Fatalf("❌ [DATABASE] Failed to parse the database URL for the migration lock: %v", err)
-	}
-	release, err := AcquireAdvisoryLock(context.Background(), connConfig, lockID, "migration")
+// no-op. It exits the process when the lease cannot be taken; use
+// AcquireLease to handle the error instead.
+func AcquireMigrationLock(dbURL string, lease string) func() {
+	release, err := AcquireLease(context.Background(), dbURL, lease)
 	if err != nil {
 		log.Fatalf("❌ [DATABASE] %v", err)
 	}
@@ -33,7 +27,7 @@ func AcquireMigrationLock(dbURL string, lockID int64) func() {
 }
 
 func RunDBMigrations(dbURL string) {
-	db, err := sql.Open("pgx", dbURL)
+	db, err := dbconn.OpenStdDB(context.Background(), dbURL)
 	if err != nil {
 		log.Fatalf("❌ [DATABASE] Failed to open SQL connection for schema migrations: %v", err)
 	}
@@ -47,7 +41,7 @@ func RunDBMigrations(dbURL string) {
 
 	log.Println("🔧 [DATABASE] Checking and running PostgreSQL schema migrations...")
 
-	release := AcquireMigrationLock(dbURL, MigrationLockID)
+	release := AcquireMigrationLock(dbURL, MigrationLease)
 	defer release()
 
 	// WithAllowMissing applies migrations whose version is lower than the one already

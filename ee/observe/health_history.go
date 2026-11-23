@@ -182,7 +182,7 @@ const outboxSendTimeout = 15 * time.Second
 
 // lockOutbox elects one drainer across replicas.
 func (h *HealthHistory) lockOutbox(ctx context.Context) (func(), bool, error) {
-	return postgres.TryAdvisoryLock(ctx, h.postgres.DB, postgres.HealthOutboxLockID, "health outbox")
+	return postgres.TryLease(ctx, h.postgres.Pool, postgres.HealthOutboxLease)
 }
 
 // deliverOutboxBatch moves one batch of events from PostgreSQL to ClickHouse.
@@ -261,9 +261,9 @@ func (h *HealthHistory) deliverOutboxBatch(ctx context.Context) (int, error) {
 }
 
 // captureSnapshots aggregates the fleet's current health into one replica's
-// snapshot, guarded by an advisory lock so only one replica runs it.
+// snapshot, guarded by a lease so only one replica runs it.
 func (h *HealthHistory) captureSnapshots(ctx context.Context) {
-	release, locked, err := postgres.TryAdvisoryLock(ctx, h.postgres.DB, postgres.HealthSnapshotLockID, "health snapshot")
+	release, locked, err := postgres.TryLease(ctx, h.postgres.Pool, postgres.HealthSnapshotLease)
 	if err != nil {
 		log.Printf("observe: taking the health snapshot lock failed: %v", err)
 		return

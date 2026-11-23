@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 	"xprem/config"
+	"xprem/internal/database/dbconn"
 	"xprem/internal/database/postgres/pgdb"
 
 	"github.com/jackc/pgx/v5"
@@ -62,6 +63,11 @@ type DBTX interface {
 type Engine struct {
 	*pgdb.Queries
 	DB DBTX
+	// Pool is the pool behind DB, for what needs a connection of its own (the
+	// job queue, leases); nil when DB is a test double.
+	Pool *pgxpool.Pool
+	// DSQL is true when the database is Aurora DSQL.
+	DSQL bool
 }
 
 type Config struct {
@@ -111,7 +117,7 @@ func LoadDBConfigFromEnv() Config {
 }
 
 func NewPostgresEngine(ctx context.Context, dbConfig Config) (*Engine, error) {
-	config, err := pgxpool.ParseConfig(dbConfig.ConnStr)
+	config, err := dbconn.ParsePoolConfig(ctx, dbConfig.ConnStr)
 	if err != nil {
 		return nil, fmt.Errorf("database configuration error: %w", err)
 	}
@@ -120,6 +126,8 @@ func NewPostgresEngine(ctx context.Context, dbConfig Config) (*Engine, error) {
 	config.MinConns = dbConfig.MinConns
 	config.MaxConnLifetime = dbConfig.MaxConnLifetime
 	config.MaxConnIdleTime = dbConfig.MaxConnIdleTime
+	dbconn.CapPoolLifetime(config, dbConfig.ConnStr)
+	dsql := dbconn.IsDSQL(dbConfig.ConnStr)
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -131,11 +139,18 @@ func NewPostgresEngine(ctx context.Context, dbConfig Config) (*Engine, error) {
 		return nil, fmt.Errorf("database system is unreachable: %w", err)
 	}
 
-	log.Println("🔌 [DATABASE] Connection pool established successfully")
+	if dsql {
+		log.Println("🔌 [DATABASE] Connection pool established successfully (Aurora DSQL)")
+	} else {
+		log.Println("🔌 [DATABASE] Connection pool established successfully")
+	}
 
+	db := RetryingPool{Pool: pool}
 	return &Engine{
-		Queries: pgdb.New(pool),
-		DB:      pool,
+		Queries: pgdb.New(db),
+		DB:      db,
+		Pool:    pool,
+		DSQL:    dsql,
 	}, nil
 }
 
@@ -146,10 +161,22 @@ func (e *Engine) Close() {
 	}
 }
 
-// WithTx executes a set of queries inside a single PostgreSQL transaction.
-// If the callback returns an error, the transaction is rolled back.
-// Otherwise, it is committed.
+// WithTx executes a set of queries inside a single transaction. If the
+// callback returns an error, the transaction is rolled back. Otherwise, it is
+// committed.
+//
+// A transaction that loses a concurrency conflict (SQLSTATE 40001) is run
+// again from the start, callback included, so fn must not have effects
+// outside the transaction that cannot be repeated. Aurora DSQL reports every
+// write-write conflict this way, at commit, instead of making the second
+// writer wait; Postgres only does under SERIALIZABLE or REPEATABLE READ.
 func (e *Engine) WithTx(ctx context.Context, fn func(q *pgdb.Queries) error) error {
+	return RetryOnConflict(ctx, func() error {
+		return e.withTxOnce(ctx, fn)
+	})
+}
+
+func (e *Engine) withTxOnce(ctx context.Context, fn func(q *pgdb.Queries) error) error {
 	tx, err := e.DB.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)

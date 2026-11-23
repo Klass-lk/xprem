@@ -31,7 +31,7 @@ func (h *HealthHistory) captureSegmentSnapshotsAt(ctx context.Context, bucket ti
 	if h.clickhouse == nil {
 		return
 	}
-	release, locked, err := postgres.TryAdvisoryLock(ctx, h.postgres.DB, postgres.HealthSegmentSnapshotLockID, "health segment snapshot")
+	release, locked, err := postgres.TryLease(ctx, h.postgres.Pool, postgres.HealthSegmentSnapshotLease)
 	if err != nil {
 		log.Printf("observe: taking the segment snapshot lock failed: %v", err)
 		return
