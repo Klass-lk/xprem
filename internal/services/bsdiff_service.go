@@ -18,8 +18,6 @@ import (
 	"xprem/internal/validation"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 )
 
 // BundlePatchRepository is the durable record of every patch job, the one the
@@ -120,9 +118,9 @@ const bsDiffComputeJobKind = "bsdiff-compute"
 // bsDiffComputeArgs names the pair by UUID for uniqueness and by row for the
 // bundle_patches record, which stays reachable even when a lookup fails.
 type bsDiffComputeArgs struct {
-	AppId            string `json:"appId" river:"unique"`
-	TargetUpdateUUID string `json:"targetUpdateUUID" river:"unique"`
-	SourceUpdateUUID string `json:"sourceUpdateUUID" river:"unique"`
+	AppId            string `json:"appId" jobs:"unique"`
+	TargetUpdateUUID string `json:"targetUpdateUUID" jobs:"unique"`
+	SourceUpdateUUID string `json:"sourceUpdateUUID" jobs:"unique"`
 	Branch           string `json:"branch"`
 	TargetUpdateId   string `json:"targetUpdateId"`
 	SourceUpdateId   string `json:"sourceUpdateId"`
@@ -130,39 +128,30 @@ type bsDiffComputeArgs struct {
 
 func (bsDiffComputeArgs) Kind() string { return bsDiffComputeJobKind }
 
-func (bsDiffComputeArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{
+func (bsDiffComputeArgs) InsertOpts() jobs.InsertOpts {
+	return jobs.InsertOpts{
 		Queue:       jobs.QueueBSDiff,
 		MaxAttempts: 5,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true,
-			// Unique only while the job is alive: a finished pair can be recomputed.
-			ByState: []rivertype.JobState{
-				rivertype.JobStateAvailable,
-				rivertype.JobStatePending,
-				rivertype.JobStateScheduled,
-				rivertype.JobStateRunning,
-				rivertype.JobStateRetryable,
-			},
-		},
+		// Unique only while the job is alive: a finished pair can be recomputed.
+		Unique: true,
 	}
 }
 
 type bsDiffComputeWorker struct {
-	river.WorkerDefaults[bsDiffComputeArgs]
+	jobs.WorkerDefaults[bsDiffComputeArgs]
 	service *BsDiffService
 }
 
-func (w *bsDiffComputeWorker) Timeout(*river.Job[bsDiffComputeArgs]) time.Duration {
+func (w *bsDiffComputeWorker) Timeout(*jobs.Job[bsDiffComputeArgs]) time.Duration {
 	return time.Minute * 15
 }
 
-func (w *bsDiffComputeWorker) Work(ctx context.Context, job *river.Job[bsDiffComputeArgs]) error {
+func (w *bsDiffComputeWorker) Work(ctx context.Context, job *jobs.Job[bsDiffComputeArgs]) error {
 	return w.service.runPatchJob(ctx, job)
 }
 
-func RegisterBSDiffWorker(workers *river.Workers, service *BsDiffService) {
-	river.AddWorker(workers, &bsDiffComputeWorker{service: service})
+func RegisterBSDiffWorker(workers *jobs.Workers, service *BsDiffService) {
+	jobs.AddWorker(workers, &bsDiffComputeWorker{service: service})
 }
 
 // maxPatchSources is how many earlier updates of the same platform get a patch toward a freshly published one.
@@ -252,7 +241,7 @@ func skipped(reason string) patchOutcome {
 }
 
 // runPatchJob wraps computeBSDiff with the bundle_patches bookkeeping.
-func (s *BsDiffService) runPatchJob(ctx context.Context, job *river.Job[bsDiffComputeArgs]) error {
+func (s *BsDiffService) runPatchJob(ctx context.Context, job *jobs.Job[bsDiffComputeArgs]) error {
 	args := job.Args
 	s.record(ctx, args, func(ctx context.Context) error {
 		return s.patches.MarkRunning(ctx, args.AppId, args.Branch, args.TargetUpdateId, args.SourceUpdateId)
@@ -266,7 +255,7 @@ func (s *BsDiffService) runPatchJob(ctx context.Context, job *river.Job[bsDiffCo
 		return nil
 	}
 
-	var cancel *river.JobCancelError
+	var cancel *jobs.CancelError
 	status := types.BundlePatchRunning
 	switch {
 	case errors.As(err, &cancel):
@@ -327,7 +316,7 @@ func (s *BsDiffService) loadUpdate(ctx context.Context, appId, updateUUID string
 		return nil, fmt.Errorf("retrieving update %s: %w", updateUUID, err)
 	}
 	if update == nil {
-		return nil, river.JobCancel(fmt.Errorf("%s: update %s not found", types.BundlePatchReasonUpdateNotFound, updateUUID))
+		return nil, jobs.JobCancel(fmt.Errorf("%s: update %s not found", types.BundlePatchReasonUpdateNotFound, updateUUID))
 	}
 	return update, nil
 }
@@ -366,7 +355,7 @@ func (s *BsDiffService) computeBSDiff(ctx context.Context, appId, targetUpdateUU
 		return patchOutcome{}, err
 	}
 	if source.Branch != target.Branch {
-		return patchOutcome{}, river.JobCancel(fmt.Errorf("%s: source %s and target %s are on different branches", types.BundlePatchReasonDifferentBranch, sourceUpdateUUID, targetUpdateUUID))
+		return patchOutcome{}, jobs.JobCancel(fmt.Errorf("%s: source %s and target %s are on different branches", types.BundlePatchReasonDifferentBranch, sourceUpdateUUID, targetUpdateUUID))
 	}
 
 	targetMapping, err := s.updateRepo.GetUpdateAssetMapping(ctx, *target)
@@ -397,11 +386,11 @@ func (s *BsDiffService) computeBSDiff(ctx context.Context, appId, targetUpdateUU
 
 	patch, err := bsdiff.Diff(sourceBundle, targetBundle)
 	if err != nil {
-		return patchOutcome{}, river.JobCancel(fmt.Errorf("computing patch %s -> %s: %w", sourceUpdateUUID, targetUpdateUUID, err))
+		return patchOutcome{}, jobs.JobCancel(fmt.Errorf("computing patch %s -> %s: %w", sourceUpdateUUID, targetUpdateUUID, err))
 	}
 	rebuilt, err := bsdiff.Patch(sourceBundle, patch)
 	if err != nil || !bytes.Equal(rebuilt, targetBundle) {
-		return patchOutcome{}, river.JobCancel(fmt.Errorf("%s: patch %s -> %s does not rebuild the target bundle: %v", types.BundlePatchReasonVerificationFailed, sourceUpdateUUID, targetUpdateUUID, err))
+		return patchOutcome{}, jobs.JobCancel(fmt.Errorf("%s: patch %s -> %s does not rebuild the target bundle: %v", types.BundlePatchReasonVerificationFailed, sourceUpdateUUID, targetUpdateUUID, err))
 	}
 
 	fullDownload, err := gzippedSize(targetBundle)
@@ -424,9 +413,9 @@ func (s *BsDiffService) computeBSDiff(ctx context.Context, appId, targetUpdateUU
 func cancelIfPermanent(err error) error {
 	switch {
 	case errors.Is(err, errBundleTooLarge):
-		return river.JobCancel(fmt.Errorf("%s: %w", types.BundlePatchReasonBundleTooLarge, err))
+		return jobs.JobCancel(fmt.Errorf("%s: %w", types.BundlePatchReasonBundleTooLarge, err))
 	case errors.Is(err, errBlobMissing):
-		return river.JobCancel(fmt.Errorf("%s: %w", types.BundlePatchReasonBlobMissing, err))
+		return jobs.JobCancel(fmt.Errorf("%s: %w", types.BundlePatchReasonBlobMissing, err))
 	}
 	return err
 }

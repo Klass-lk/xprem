@@ -131,8 +131,12 @@ func (s *PostgresIdentityRepository) UpsertSchemaKey(ctx context.Context, appID 
 	return saved, nil
 }
 
-// DeleteSchemaKey removes a key from the allowlist and wipes its autocomplete stats in the
-// same transaction. Values already merged into device metadata are left in place.
+// DeleteSchemaKey removes a key from the allowlist, then wipes its autocomplete stats in
+// batches: a key can have any number of distinct values, more than one transaction may
+// delete on Aurora DSQL. Ingestion stops counting the key as soon as it leaves the
+// allowlist, so the stats left by an interrupted wipe are only stale autocomplete
+// entries, gone on the next delete of the key. Values already merged into device metadata
+// are left in place.
 func (s *PostgresIdentityRepository) DeleteSchemaKey(ctx context.Context, appID string, key string) (bool, error) {
 	appUUID, err := repository.ParsePgUUID(appID)
 	if err != nil {
@@ -144,14 +148,16 @@ func (s *PostgresIdentityRepository) DeleteSchemaKey(ctx context.Context, appID 
 		if err != nil {
 			return fmt.Errorf("deleting identity schema key: %w", err)
 		}
-		if err := q.DeleteIdentityValueStatsForKey(ctx, pgdb.DeleteIdentityValueStatsForKeyParams{AppID: appUUID, Key: key}); err != nil {
-			return fmt.Errorf("deleting identity value stats: %w", err)
-		}
 		deleted = tag.RowsAffected() > 0
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if _, err := database.DrainBatches(ctx, database.DeleteBatch, func(ctx context.Context, batch int32) (int64, error) {
+		return s.engine.Queries.DrainIdentityValueStatsForKey(ctx, pgdb.DrainIdentityValueStatsForKeyParams{AppID: appUUID, Key: key, Batch: batch})
+	}); err != nil {
+		return deleted, fmt.Errorf("deleting identity value stats: %w", err)
 	}
 	return deleted, nil
 }
@@ -613,14 +619,6 @@ func (s *PostgresIdentityRepository) TouchDevice(ctx context.Context, appID stri
 		touch.Lat = geo.Lat
 		touch.Lng = geo.Lng
 	}
-	rows, err := s.engine.TouchDeviceIdentity(ctx, touch)
-	if err != nil {
-		return fmt.Errorf("touching device: %w", err)
-	}
-	if rows == 1 {
-		return s.resolveUpdateFailures(ctx, appUUID, clientUUID, currentUpdate, observedAt)
-	}
-
 	register := pgdb.RegisterDeviceParams{
 		AppID: appUUID, EasClientID: clientUUID,
 		CurrentUpdateID: currentUpdate, ObservedAt: observedAt,
@@ -638,14 +636,33 @@ func (s *PostgresIdentityRepository) TouchDevice(ctx context.Context, appID stri
 		register.Lat = geo.Lat
 		register.Lng = geo.Lng
 	}
-	// Two racers both landing here is absorbed by the upsert's ON CONFLICT.
-	registered, err := s.engine.RegisterDevice(ctx, register)
+
+	// Touch, or register a device never seen; one transaction so the outbox
+	// sees the device as it was before either.
+	var written int64
+	err = withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, outboxTracking{device: true}, func(q *pgdb.Queries) error {
+		rows, err := q.TouchDeviceIdentity(ctx, touch)
+		if err != nil {
+			return fmt.Errorf("touching device: %w", err)
+		}
+		if rows == 1 {
+			written = rows
+			return nil
+		}
+		// Two racers both landing here is absorbed by the upsert's ON CONFLICT.
+		registered, err := q.RegisterDevice(ctx, register)
+		if err != nil {
+			return fmt.Errorf("registering device: %w", err)
+		}
+		written = registered
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("registering device: %w", err)
+		return err
 	}
 	// Zero rows means the conflict arm rejected this observation as older than the one on
 	// file; it must not be allowed to close or reopen a failure either.
-	if registered == 0 {
+	if written == 0 {
 		return nil
 	}
 	return s.resolveUpdateFailures(ctx, appUUID, clientUUID, currentUpdate, observedAt)
@@ -662,19 +679,26 @@ func (s *PostgresIdentityRepository) resolveUpdateFailures(
 	if !currentUpdate.Valid {
 		return nil
 	}
-	if _, err := s.engine.ResolveDeviceUpdateFailures(ctx, pgdb.ResolveDeviceUpdateFailuresParams{
-		AppID:       appUUID,
-		EasClientID: clientUUID,
-		UpdateUuid:  currentUpdate,
-		ObservedAt:  observedAt,
+	failures := outboxTracking{failures: true}
+	if err := withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, failures, func(q *pgdb.Queries) error {
+		_, err := q.ResolveDeviceUpdateFailures(ctx, pgdb.ResolveDeviceUpdateFailuresParams{
+			AppID:       appUUID,
+			EasClientID: clientUUID,
+			UpdateUuid:  currentUpdate,
+			ObservedAt:  observedAt,
+		})
+		return err
 	}); err != nil {
 		log.Printf("identity: resolving update failures failed: %v", err)
 	}
 	// Reversible, for a device that meets the same broken update again after an aborted rollout.
-	if _, err := s.engine.ReopenDeviceUpdateFailures(ctx, pgdb.ReopenDeviceUpdateFailuresParams{
-		AppID:       appUUID,
-		EasClientID: clientUUID,
-		UpdateUuid:  currentUpdate,
+	if err := withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, failures, func(q *pgdb.Queries) error {
+		_, err := q.ReopenDeviceUpdateFailures(ctx, pgdb.ReopenDeviceUpdateFailuresParams{
+			AppID:       appUUID,
+			EasClientID: clientUUID,
+			UpdateUuid:  currentUpdate,
+		})
+		return err
 	}); err != nil {
 		log.Printf("identity: reopening update failures failed: %v", err)
 	}
@@ -698,13 +722,15 @@ func (s *PostgresIdentityRepository) RecordUpdateFailures(ctx context.Context, a
 		if err != nil {
 			continue // forged id in the header: skip, never fail the batch
 		}
-		if err := s.engine.UpsertDeviceUpdateFailure(ctx, pgdb.UpsertDeviceUpdateFailureParams{
-			AppID:       appUUID,
-			EasClientID: clientUUID,
-			UpdateUuid:  updateUUID,
-			FailureType: string(failureType),
-			FatalError:  fatalError,
-			OccurredAt:  pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+		if err := withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, outboxTracking{failures: true}, func(q *pgdb.Queries) error {
+			return q.UpsertDeviceUpdateFailure(ctx, pgdb.UpsertDeviceUpdateFailureParams{
+				AppID:       appUUID,
+				EasClientID: clientUUID,
+				UpdateUuid:  updateUUID,
+				FailureType: string(failureType),
+				FatalError:  fatalError,
+				OccurredAt:  pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+			})
 		}); err != nil {
 			return fmt.Errorf("recording update failure: %w", err)
 		}
@@ -727,12 +753,14 @@ func (s *PostgresIdentityRepository) RecordRuntimeFailure(ctx context.Context, a
 	if err != nil {
 		return err
 	}
-	if err := s.engine.RecordDeviceRuntimeFailure(ctx, pgdb.RecordDeviceRuntimeFailureParams{
-		AppID:       appUUID,
-		EasClientID: clientUUID,
-		UpdateUuid:  updateUUID,
-		FatalError:  fatalError,
-		OccurredAt:  pgtype.Timestamptz{Time: occurredAt.UTC(), Valid: true},
+	if err := withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, outboxTracking{failures: true}, func(q *pgdb.Queries) error {
+		return q.RecordDeviceRuntimeFailure(ctx, pgdb.RecordDeviceRuntimeFailureParams{
+			AppID:       appUUID,
+			EasClientID: clientUUID,
+			UpdateUuid:  updateUUID,
+			FatalError:  fatalError,
+			OccurredAt:  pgtype.Timestamptz{Time: occurredAt.UTC(), Valid: true},
+		})
 	}); err != nil {
 		return fmt.Errorf("recording runtime failure: %w", err)
 	}
@@ -755,11 +783,14 @@ func (s *PostgresIdentityRepository) ResolveRuntimeFailure(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	if _, err := s.engine.ResolveDeviceRuntimeFailure(ctx, pgdb.ResolveDeviceRuntimeFailureParams{
-		AppID:       appUUID,
-		EasClientID: clientUUID,
-		UpdateUuid:  updateUUID,
-		OccurredAt:  pgtype.Timestamptz{Time: occurredAt.UTC(), Valid: true},
+	if err := withDeviceOutbox(ctx, s.engine, appUUID, clientUUID, outboxTracking{failures: true}, func(q *pgdb.Queries) error {
+		_, err := q.ResolveDeviceRuntimeFailure(ctx, pgdb.ResolveDeviceRuntimeFailureParams{
+			AppID:       appUUID,
+			EasClientID: clientUUID,
+			UpdateUuid:  updateUUID,
+			OccurredAt:  pgtype.Timestamptz{Time: occurredAt.UTC(), Valid: true},
+		})
+		return err
 	}); err != nil {
 		return fmt.Errorf("resolving runtime failure: %w", err)
 	}

@@ -592,24 +592,6 @@ func (q *Queries) DeleteIdentitySchemaKey(ctx context.Context, arg DeleteIdentit
 	return q.db.Exec(ctx, deleteIdentitySchemaKey, arg.AppID, arg.Key)
 }
 
-const deleteIdentityValueStatsForKey = `-- name: DeleteIdentityValueStatsForKey :exec
-DELETE FROM identity_value_stats
-WHERE app_id = $1 AND key = $2
-`
-
-type DeleteIdentityValueStatsForKeyParams struct {
-	AppID pgtype.UUID `json:"app_id"`
-	Key   string      `json:"key"`
-}
-
-// Wipes the autocomplete entries of a key when it leaves the allowlist, so
-// searchMetadata never suggests values of a key the operator removed. The
-// values already merged into device_identity.metadata are left in place.
-func (q *Queries) DeleteIdentityValueStatsForKey(ctx context.Context, arg DeleteIdentityValueStatsForKeyParams) error {
-	_, err := q.db.Exec(ctx, deleteIdentityValueStatsForKey, arg.AppID, arg.Key)
-	return err
-}
-
 const deleteRefreshTokenFamily = `-- name: DeleteRefreshTokenFamily :exec
 DELETE FROM refresh_tokens
 WHERE family_id = $1
@@ -732,18 +714,6 @@ func (q *Queries) DevicesOnUpdateByIDs(ctx context.Context, arg DevicesOnUpdateB
 	return items, nil
 }
 
-const discardDeviceHealthOutbox = `-- name: DiscardDeviceHealthOutbox :exec
-DELETE FROM device_health_outbox
-`
-
-// A deployment with no ClickHouse has no historical-health consumer. Its
-// uniform no-ClickHouse replicas periodically discard this otherwise
-// unbounded queue; PostgreSQL instant-T health does not depend on it.
-func (q *Queries) DiscardDeviceHealthOutbox(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, discardDeviceHealthOutbox)
-	return err
-}
-
 const ensureDeviceIdentity = `-- name: EnsureDeviceIdentity :exec
 INSERT INTO device_identity (app_id, eas_client_id)
 VALUES ($1, $2)
@@ -755,6 +725,9 @@ type EnsureDeviceIdentityParams struct {
 	EasClientID pgtype.UUID `json:"eas_client_id"`
 }
 
+// Wipes the autocomplete entries of a key when it leaves the allowlist, so
+// searchMetadata never suggests values of a key the operator removed. The
+// values already merged into device_identity.metadata are left in place.
 // Creates the row if this install was never seen. Split from the update on
 // purpose: FOR UPDATE cannot lock a row that does not exist yet, so two
 // concurrent first identifies of the same install would both merge against
@@ -4899,6 +4872,7 @@ func (q *Queries) ListRoles(ctx context.Context) ([]Role, error) {
 }
 
 const listUpdateHealthStateDeltas = `-- name: ListUpdateHealthStateDeltas :many
+
 WITH failure_islands AS (
     -- A device is failing on an update from its first fault until its last one
     -- clears, and one device counts ONCE however many faults it holds: since
@@ -5007,6 +4981,10 @@ type ListUpdateHealthStateDeltasRow struct {
 	FailingDelta int64       `json:"failing_delta"`
 }
 
+// A deployment with no ClickHouse has no historical-health consumer. Its
+// uniform no-ClickHouse replicas periodically discard this otherwise
+// unbounded queue; PostgreSQL instant-T health does not depend on it.
+// The loop lives in Engine callers: DrainHealthOutbox in batched_deletes.sql.
 // Absolute current health for every update the fleet is on. Three kinds of
 // row, and they answer different questions:
 //
@@ -5531,25 +5509,43 @@ func (q *Queries) MigrateLegacyUpdate(ctx context.Context, arg MigrateLegacyUpda
 
 const purgeAuditLogEventsBefore = `-- name: PurgeAuditLogEventsBefore :execresult
 DELETE FROM audit_log_events
-WHERE occurred_at < $1
+WHERE id IN (
+    SELECT e.id FROM audit_log_events e
+    WHERE e.occurred_at < $1
+    LIMIT $2)
 `
 
+type PurgeAuditLogEventsBeforeParams struct {
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Batch      int32              `json:"batch"`
+}
+
 // The retention purge, the audit table's single mutation besides inserts.
-func (q *Queries) PurgeAuditLogEventsBefore(ctx context.Context, occurredAt pgtype.Timestamptz) (pgconn.CommandTag, error) {
-	return q.db.Exec(ctx, purgeAuditLogEventsBefore, occurredAt)
+// One batch per call (see batched_deletes.sql): the caller loops.
+func (q *Queries) PurgeAuditLogEventsBefore(ctx context.Context, arg PurgeAuditLogEventsBeforeParams) (pgconn.CommandTag, error) {
+	return q.db.Exec(ctx, purgeAuditLogEventsBefore, arg.OccurredAt, arg.Batch)
 }
 
 const purgeExportedAuditLogEventsBefore = `-- name: PurgeExportedAuditLogEventsBefore :execresult
 DELETE FROM audit_log_events
-WHERE occurred_at < $1
-  AND id <= (SELECT last_exported_id FROM audit_export_state)
+WHERE id IN (
+    SELECT e.id FROM audit_log_events e
+    WHERE e.occurred_at < $1
+      AND e.id <= (SELECT last_exported_id FROM audit_export_state)
+    LIMIT $2)
 `
+
+type PurgeExportedAuditLogEventsBeforeParams struct {
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Batch      int32              `json:"batch"`
+}
 
 // The retention purge while archiving is enabled: an expired row that the
 // exporter has not archived yet is kept until it is, so "purged rows live on
 // in the archive" holds even when the purge races a large export backlog.
-func (q *Queries) PurgeExportedAuditLogEventsBefore(ctx context.Context, occurredAt pgtype.Timestamptz) (pgconn.CommandTag, error) {
-	return q.db.Exec(ctx, purgeExportedAuditLogEventsBefore, occurredAt)
+// One batch per call, like PurgeAuditLogEventsBefore.
+func (q *Queries) PurgeExportedAuditLogEventsBefore(ctx context.Context, arg PurgeExportedAuditLogEventsBeforeParams) (pgconn.CommandTag, error) {
+	return q.db.Exec(ctx, purgeExportedAuditLogEventsBefore, arg.OccurredAt, arg.Batch)
 }
 
 const recordDeviceRuntimeFailure = `-- name: RecordDeviceRuntimeFailure :exec

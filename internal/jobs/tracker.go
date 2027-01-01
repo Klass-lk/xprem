@@ -6,9 +6,7 @@ import (
 	"log"
 	"sync"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Output struct {
@@ -17,12 +15,35 @@ type Output struct {
 	Warnings  []string `json:"warnings,omitempty"`
 }
 
-func OutputOf(job *rivertype.JobRow) Output {
+func OutputOf(job *JobRow) Output {
 	var out Output
 	if raw := job.Output(); raw != nil {
 		_ = json.Unmarshal(raw, &out)
 	}
 	return out
+}
+
+// jobContext is what a running job's context carries, so its body can record
+// output without being handed the client.
+type jobContext struct {
+	pool *pgxpool.Pool
+	id   int64
+}
+
+type jobContextKey struct{}
+
+// RecordOutput stores v as the running job's output; a no-op outside a job.
+func RecordOutput(ctx context.Context, v any) error {
+	job, ok := ctx.Value(jobContextKey{}).(*jobContext)
+	if !ok {
+		return nil
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = job.pool.Exec(ctx, `UPDATE background_jobs SET output = $2 WHERE id = $1`, job.id, encoded)
+	return err
 }
 
 // Tracker counts a job's work items and persists each move as the job's output.
@@ -60,17 +81,9 @@ func (t *Tracker) Output() Output {
 	return t.out
 }
 
+// persist is a no-op when the body runs outside a job, as in unit tests.
 func (t *Tracker) persist(ctx context.Context, current Output) {
-	// No client in the context means the body runs outside River, as in unit tests.
-	client, err := river.ClientFromContextSafely[pgx.Tx](ctx)
-	if err != nil {
-		return
-	}
-	if err := river.RecordOutput(ctx, current); err != nil {
-		log.Printf("[jobs] job %d could not record progress: %v", t.jobId, err)
-		return
-	}
-	if _, err := client.JobUpdate(ctx, t.jobId, &river.JobUpdateParams{}); err != nil {
+	if err := RecordOutput(ctx, current); err != nil {
 		log.Printf("[jobs] job %d could not persist progress: %v", t.jobId, err)
 	}
 }

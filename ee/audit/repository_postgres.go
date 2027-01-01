@@ -115,18 +115,26 @@ func (s *PostgresAuditRepository) List(ctx context.Context, params ListParams) (
 
 func (s *PostgresAuditRepository) PurgeBefore(ctx context.Context, cutoff time.Time, exportedOnly bool) (int64, error) {
 	pgCutoff := pgtype.Timestamptz{Time: cutoff, Valid: true}
+	// In batches: a retention backlog can be any size, and Aurora DSQL
+	// refuses a transaction that deletes more than 3,000 rows.
 	if exportedOnly {
-		commandTag, err := s.engine.Queries.PurgeExportedAuditLogEventsBefore(ctx, pgCutoff)
+		purged, err := database.DrainBatches(ctx, database.DeleteBatch, func(ctx context.Context, batch int32) (int64, error) {
+			tag, err := s.engine.Queries.PurgeExportedAuditLogEventsBefore(ctx, pgdb.PurgeExportedAuditLogEventsBeforeParams{OccurredAt: pgCutoff, Batch: batch})
+			return tag.RowsAffected(), err
+		})
 		if err != nil {
-			return 0, fmt.Errorf("failed to purge exported audit events from database: %w", err)
+			return purged, fmt.Errorf("failed to purge exported audit events from database: %w", err)
 		}
-		return commandTag.RowsAffected(), nil
+		return purged, nil
 	}
-	commandTag, err := s.engine.Queries.PurgeAuditLogEventsBefore(ctx, pgCutoff)
+	purged, err := database.DrainBatches(ctx, database.DeleteBatch, func(ctx context.Context, batch int32) (int64, error) {
+		tag, err := s.engine.Queries.PurgeAuditLogEventsBefore(ctx, pgdb.PurgeAuditLogEventsBeforeParams{OccurredAt: pgCutoff, Batch: batch})
+		return tag.RowsAffected(), err
+	})
 	if err != nil {
-		return 0, fmt.Errorf("failed to purge audit events from database: %w", err)
+		return purged, fmt.Errorf("failed to purge audit events from database: %w", err)
 	}
-	return commandTag.RowsAffected(), nil
+	return purged, nil
 }
 
 func (s *PostgresAuditRepository) ListAfter(ctx context.Context, afterID int64, limit int) ([]Event, error) {
@@ -152,9 +160,9 @@ func (s *PostgresAuditRepository) ExportCursor(ctx context.Context) (int64, erro
 	return cursor, nil
 }
 
-// TryExportLock claims the "one exporter at a time" advisory lock.
+// TryExportLock claims the "one exporter at a time" lease.
 func (s *PostgresAuditRepository) TryExportLock(ctx context.Context) (func(), bool, error) {
-	return postgres.TryAdvisoryLock(ctx, s.engine.DB, postgres.AuditExportLockID, "audit export")
+	return postgres.TryLease(ctx, s.engine.Pool, postgres.AuditExportLease)
 }
 
 func (s *PostgresAuditRepository) AdvanceExportCursor(ctx context.Context, from int64, to int64) (bool, error) {

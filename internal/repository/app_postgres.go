@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"log"
 	"time"
 	"xprem/config"
 	"xprem/internal/database"
@@ -57,6 +58,15 @@ func (s *PostgresAppRepository) InsertApp(ctx context.Context, app InsertAppPara
 func (s *PostgresAppRepository) DeleteAppByID(ctx context.Context, id string) error {
 	pgAppID := ToPgUUID(id)
 	commandTag, err := s.engine.Queries.DeleteAppByID(ctx, pgAppID)
+	if database.IsRowLimitExceeded(err) {
+		// Too much under it for one transaction on Aurora DSQL: empty it in
+		// batches, then delete what is left.
+		log.Printf("[apps] app %s is too large to delete in one transaction, deleting its rows in batches", id)
+		if err := drainApp(ctx, s.engine, pgAppID); err != nil {
+			return fmt.Errorf("failed to delete app from database: %w", err)
+		}
+		commandTag, err = s.engine.Queries.DeleteAppByID(ctx, pgAppID)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to delete app from database: %w", err)
 	}
